@@ -1,23 +1,29 @@
-"""Tests for lifespan functionality in both low-level and FastMCP servers."""
+"""Tests for lifespan functionality in both low-level and MCPServer servers."""
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import anyio
 import pytest
-from pydantic import TypeAdapter
-
-from mcp.server.fastmcp import Context, FastMCP
-from mcp.server.lowlevel.server import NotificationOptions, Server
-from mcp.server.models import InitializationOptions
-from mcp.types import (
+from mcp_types import (
+    CallToolRequestParams,
+    CallToolResult,
     ClientCapabilities,
     Implementation,
     InitializeRequestParams,
     JSONRPCMessage,
     JSONRPCNotification,
     JSONRPCRequest,
+    JSONRPCResponse,
+    TextContent,
 )
+from pydantic import TypeAdapter
+
+from mcp.server import ServerRequestContext
+from mcp.server.lowlevel.server import NotificationOptions, Server
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.models import InitializationOptions
+from mcp.shared.message import SessionMessage
 
 
 @pytest.mark.anyio
@@ -34,29 +40,23 @@ async def test_lowlevel_server_lifespan():
         finally:
             context["shutdown"] = True
 
-    server = Server("test", lifespan=test_lifespan)
-
-    # Create memory streams for testing
-    send_stream1, receive_stream1 = anyio.create_memory_object_stream(100)
-    send_stream2, receive_stream2 = anyio.create_memory_object_stream(100)
-
     # Create a tool that accesses lifespan context
-    @server.call_tool()
-    async def check_lifespan(name: str, arguments: dict) -> list:
-        ctx = server.request_context
+    async def check_lifespan(
+        ctx: ServerRequestContext[dict[str, bool]], params: CallToolRequestParams
+    ) -> CallToolResult:
         assert isinstance(ctx.lifespan_context, dict)
         assert ctx.lifespan_context["started"]
         assert not ctx.lifespan_context["shutdown"]
-        return [{"type": "text", "text": "true"}]
+        return CallToolResult(content=[TextContent(type="text", text="true")])
+
+    server = Server[dict[str, bool]]("test", lifespan=test_lifespan, on_call_tool=check_lifespan)
+
+    # Create memory streams for testing
+    send_stream1, receive_stream1 = anyio.create_memory_object_stream[SessionMessage](100)
+    send_stream2, receive_stream2 = anyio.create_memory_object_stream[SessionMessage](100)
 
     # Run server in background task
-    async with (
-        anyio.create_task_group() as tg,
-        send_stream1,
-        receive_stream1,
-        send_stream2,
-        receive_stream2,
-    ):
+    async with anyio.create_task_group() as tg, send_stream1, receive_stream1, send_stream2, receive_stream2:
 
         async def run_server():
             await server.run(
@@ -77,13 +77,13 @@ async def test_lowlevel_server_lifespan():
 
         # Initialize the server
         params = InitializeRequestParams(
-            protocolVersion="2024-11-05",
+            protocol_version="2024-11-05",
             capabilities=ClientCapabilities(),
-            clientInfo=Implementation(name="test-client", version="0.1.0"),
+            client_info=Implementation(name="test-client", version="0.1.0"),
         )
         await send_stream1.send(
-            JSONRPCMessage(
-                root=JSONRPCRequest(
+            SessionMessage(
+                JSONRPCRequest(
                     jsonrpc="2.0",
                     id=1,
                     method="initialize",
@@ -92,21 +92,15 @@ async def test_lowlevel_server_lifespan():
             )
         )
         response = await receive_stream2.receive()
+        response = response.message
 
         # Send initialized notification
-        await send_stream1.send(
-            JSONRPCMessage(
-                root=JSONRPCNotification(
-                    jsonrpc="2.0",
-                    method="notifications/initialized",
-                )
-            )
-        )
+        await send_stream1.send(SessionMessage(JSONRPCNotification(jsonrpc="2.0", method="notifications/initialized")))
 
         # Call the tool to verify lifespan context
         await send_stream1.send(
-            JSONRPCMessage(
-                root=JSONRPCRequest(
+            SessionMessage(
+                JSONRPCRequest(
                     jsonrpc="2.0",
                     id=2,
                     method="tools/call",
@@ -117,18 +111,21 @@ async def test_lowlevel_server_lifespan():
 
         # Get response and verify
         response = await receive_stream2.receive()
-        assert response.root.result["content"][0]["text"] == "true"
+        response = response.message
+        assert isinstance(response, JSONRPCMessage)
+        assert isinstance(response, JSONRPCResponse)
+        assert response.result["content"][0]["text"] == "true"
 
         # Cancel server task
         tg.cancel_scope.cancel()
 
 
 @pytest.mark.anyio
-async def test_fastmcp_server_lifespan():
-    """Test that lifespan works in FastMCP server."""
+async def test_mcpserver_server_lifespan():
+    """Test that lifespan works in MCPServer server."""
 
     @asynccontextmanager
-    async def test_lifespan(server: FastMCP) -> AsyncIterator[dict]:
+    async def test_lifespan(server: MCPServer) -> AsyncIterator[dict[str, bool]]:
         """Test lifespan context that tracks startup/shutdown."""
         context = {"started": False, "shutdown": False}
         try:
@@ -137,11 +134,11 @@ async def test_fastmcp_server_lifespan():
         finally:
             context["shutdown"] = True
 
-    server = FastMCP("test", lifespan=test_lifespan)
+    server = MCPServer("test", lifespan=test_lifespan)
 
     # Create memory streams for testing
-    send_stream1, receive_stream1 = anyio.create_memory_object_stream(100)
-    send_stream2, receive_stream2 = anyio.create_memory_object_stream(100)
+    send_stream1, receive_stream1 = anyio.create_memory_object_stream[SessionMessage](100)
+    send_stream2, receive_stream2 = anyio.create_memory_object_stream[SessionMessage](100)
 
     # Add a tool that checks lifespan context
     @server.tool()
@@ -153,19 +150,13 @@ async def test_fastmcp_server_lifespan():
         return True
 
     # Run server in background task
-    async with (
-        anyio.create_task_group() as tg,
-        send_stream1,
-        receive_stream1,
-        send_stream2,
-        receive_stream2,
-    ):
+    async with anyio.create_task_group() as tg, send_stream1, receive_stream1, send_stream2, receive_stream2:
 
         async def run_server():
-            await server._mcp_server.run(
+            await server._lowlevel_server.run(
                 receive_stream1,
                 send_stream2,
-                server._mcp_server.create_initialization_options(),
+                server._lowlevel_server.create_initialization_options(),
                 raise_exceptions=True,
             )
 
@@ -173,13 +164,13 @@ async def test_fastmcp_server_lifespan():
 
         # Initialize the server
         params = InitializeRequestParams(
-            protocolVersion="2024-11-05",
+            protocol_version="2024-11-05",
             capabilities=ClientCapabilities(),
-            clientInfo=Implementation(name="test-client", version="0.1.0"),
+            client_info=Implementation(name="test-client", version="0.1.0"),
         )
         await send_stream1.send(
-            JSONRPCMessage(
-                root=JSONRPCRequest(
+            SessionMessage(
+                JSONRPCRequest(
                     jsonrpc="2.0",
                     id=1,
                     method="initialize",
@@ -188,21 +179,15 @@ async def test_fastmcp_server_lifespan():
             )
         )
         response = await receive_stream2.receive()
+        response = response.message
 
         # Send initialized notification
-        await send_stream1.send(
-            JSONRPCMessage(
-                root=JSONRPCNotification(
-                    jsonrpc="2.0",
-                    method="notifications/initialized",
-                )
-            )
-        )
+        await send_stream1.send(SessionMessage(JSONRPCNotification(jsonrpc="2.0", method="notifications/initialized")))
 
         # Call the tool to verify lifespan context
         await send_stream1.send(
-            JSONRPCMessage(
-                root=JSONRPCRequest(
+            SessionMessage(
+                JSONRPCRequest(
                     jsonrpc="2.0",
                     id=2,
                     method="tools/call",
@@ -213,7 +198,10 @@ async def test_fastmcp_server_lifespan():
 
         # Get response and verify
         response = await receive_stream2.receive()
-        assert response.root.result["content"][0]["text"] == "true"
+        response = response.message
+        assert isinstance(response, JSONRPCMessage)
+        assert isinstance(response, JSONRPCResponse)
+        assert response.result["content"][0]["text"] == "true"
 
         # Cancel server task
         tg.cancel_scope.cancel()
